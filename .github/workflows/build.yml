@@ -1,0 +1,203 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test, Build & Package (Universal macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version metadata
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            APP_VERSION="${TAG#v}"
+            ARTIFACT_VERSION="${TAG}"
+          else
+            SHORT_SHA="${GITHUB_SHA::7}"
+            APP_VERSION="1.0.0"
+            ARTIFACT_VERSION="dev-${SHORT_SHA}"
+          fi
+          echo "app_version=${APP_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "artifact_version=${ARTIFACT_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved app_version=${APP_VERSION}, artifact_version=${ARTIFACT_VERSION}, build_number=${GITHUB_RUN_NUMBER}"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Import Developer ID certificate (optional)
+        id: signing
+        shell: bash
+        env:
+          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          DEVELOPER_ID_SIGN_IDENTITY: ${{ secrets.DEVELOPER_ID_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "${DEVELOPER_ID_CERT_P12}" ]]; then
+            echo "No DEVELOPER_ID_CERT_P12 secret configured; using ad-hoc signing."
+            echo "identity=-" >> "${GITHUB_OUTPUT}"
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/dockhop-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+
+          echo "${DEVELOPER_ID_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" \
+            -P "${DEVELOPER_ID_CERT_PASSWORD}" \
+            -A -t cert -f pkcs12 \
+            -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+
+          rm -f "${CERT_PATH}"
+
+          if [[ -n "${DEVELOPER_ID_SIGN_IDENTITY}" ]]; then
+            IDENTITY="${DEVELOPER_ID_SIGN_IDENTITY}"
+          else
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" \
+              | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          fi
+
+          if [[ -z "${IDENTITY}" ]]; then
+            echo "Error: Could not find a 'Developer ID Application' identity in the imported certificate." >&2
+            exit 1
+          fi
+
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "identity=${IDENTITY}" >> "${GITHUB_OUTPUT}"
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+          echo "Using signing identity: ${IDENTITY}"
+
+      - name: Build Universal DockHop.app
+        env:
+          UNIVERSAL: "1"
+          VERSION: ${{ steps.version.outputs.app_version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: |
+          chmod +x Scripts/build-app.sh Scripts/package-release.sh Scripts/generate-vector-icon.swift
+          ./Scripts/build-app.sh
+          lipo -info build/DockHop.app/Contents/MacOS/DockHop
+
+      - name: Notarize & staple app (optional)
+        id: notarize
+        shell: bash
+        env:
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [[ "${IS_SIGNED}" != "true" || -z "${APPLE_ID}" || -z "${APPLE_TEAM_ID}" || -z "${APPLE_APP_SPECIFIC_PASSWORD}" ]]; then
+            echo "Skipping Apple notarization (Developer ID + Apple ID secrets not all configured)."
+            echo "notarized=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          NOTARY_ZIP="${RUNNER_TEMP}/DockHop-notarize.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/DockHop.app "${NOTARY_ZIP}"
+
+          xcrun notarytool submit "${NOTARY_ZIP}" \
+            --apple-id "${APPLE_ID}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+            --wait
+
+          xcrun stapler staple build/DockHop.app
+          xcrun stapler validate build/DockHop.app
+          rm -f "${NOTARY_ZIP}"
+
+          echo "notarized=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Package ZIP, DMG & SHA256SUMS
+        env:
+          VERSION: ${{ steps.version.outputs.artifact_version }}
+          IS_NOTARIZED: ${{ steps.notarize.outputs.notarized }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          ./Scripts/package-release.sh
+
+          if [[ "${IS_NOTARIZED}" == "true" ]]; then
+            DMG_PATH="build/dist/DockHop-${VERSION}.dmg"
+            codesign --force --sign "${SIGN_IDENTITY}" --timestamp "${DMG_PATH}"
+            xcrun notarytool submit "${DMG_PATH}" \
+              --apple-id "${APPLE_ID}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --wait
+            xcrun stapler staple "${DMG_PATH}"
+            (
+              cd build/dist
+              shasum -a 256 "DockHop-${VERSION}.zip" "DockHop-${VERSION}.dmg" > SHA256SUMS.txt
+            )
+          fi
+
+      - name: Clean up temporary signing keychain
+        if: always() && steps.signing.outputs.keychain_path != ''
+        run: security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DockHop-${{ steps.version.outputs.artifact_version }}
+          path: build/dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: DockHop-${{ github.ref_name }}
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --repo "${REPO}" --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --repo "${REPO}" \
+              --title "DockHop ${TAG}" \
+              --generate-notes
+          fi

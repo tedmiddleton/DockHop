@@ -7,18 +7,26 @@ BUNDLE_ID="${BUNDLE_ID:-com.dockhop.app}"
 VERSION="${VERSION:-1.0.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+UNIVERSAL="${UNIVERSAL:-0}"
 OUT_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 
 cd "${ROOT_DIR}"
 
 SWIFT_FLAGS=()
+if [[ "${UNIVERSAL}" == "1" ]]; then
+  SWIFT_FLAGS+=(--arch arm64 --arch x86_64)
+fi
 if [[ -n "${SWIFT_BUILD_FLAGS:-}" ]]; then
   # shellcheck disable=SC2206
-  SWIFT_FLAGS=(${SWIFT_BUILD_FLAGS})
+  SWIFT_FLAGS+=(${SWIFT_BUILD_FLAGS})
 fi
 
-echo "Building ${APP_NAME} (release)..."
+if [[ "${UNIVERSAL}" == "1" ]]; then
+  echo "Building ${APP_NAME} (release, universal arm64 + x86_64)..."
+else
+  echo "Building ${APP_NAME} (release)..."
+fi
 swift build -c release "${SWIFT_FLAGS[@]}"
 
 BIN_DIR="$(swift build -c release "${SWIFT_FLAGS[@]}" --show-bin-path)"
@@ -80,7 +88,13 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 EOF
 
 echo "Signing ${APP_BUNDLE} with identity '${SIGN_IDENTITY}'..."
-codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+CODESIGN_ARGS=(--force --deep --sign "${SIGN_IDENTITY}")
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+  # Hardened runtime + secure timestamp are required for Apple notarization.
+  CODESIGN_ARGS+=(--options runtime --timestamp)
+fi
+codesign "${CODESIGN_ARGS[@]}" "${APP_BUNDLE}"
+codesign --verify --verbose=2 "${APP_BUNDLE}"
 
 echo "Done! App bundle ready at:"
 echo "  ${APP_BUNDLE}"

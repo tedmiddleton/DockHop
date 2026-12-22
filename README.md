@@ -27,13 +27,43 @@ swift test
 # Build a runnable DockHop.app bundle in build/DockHop.app
 ./Scripts/build-app.sh
 
+# Build a Universal (Apple Silicon + Intel) app + ZIP/DMG release artifacts
+UNIVERSAL=1 ./Scripts/build-app.sh
+./Scripts/package-release.sh
+
 # Install to /Applications and launch
 cp -R build/DockHop.app /Applications/
 open /Applications/DockHop.app
 ```
 
-> **Tip:** To sign with your own Apple Development / Developer ID certificate instead of ad-hoc signing, run:
-> `SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./Scripts/build-app.sh`
+> **Tip:** To sign with your own Apple Developer ID certificate instead of ad-hoc signing, run:
+> `SIGN_IDENTITY="Developer ID Application: Eloquent Software (TEAMID)" ./Scripts/build-app.sh`
+
+## GitHub Actions & Releases
+
+The [Build & Release](.github/workflows/build.yml) workflow automatically runs `swift test`, builds a Universal (`arm64` + `x86_64`) `DockHop.app`, and packages `.zip`, `.dmg`, and `SHA256SUMS.txt`:
+
+- **Every push / PR / manual run:** uploads a downloadable artifact on the GitHub Actions run page.
+- **Version tags (`v*`):** automatically publishes a GitHub Release with the `.zip`, `.dmg`, and checksums attached:
+  ```bash
+  git tag v1.0.0
+  git push origin v1.0.0
+  ```
+
+### Enabling Developer ID Signing & Notarization in CI (Optional)
+
+Without secrets, CI ad-hoc signs the bundle (users downloading from a browser can clear Gatekeeper once via `xattr -cr /Applications/DockHop.app` or **System Settings → Privacy & Security → Open Anyway**).
+
+To enable automatic Developer ID signing and Apple notarization, add these GitHub Repository Secrets (**Settings → Secrets and variables → Actions**):
+
+| Secret | Value |
+| --- | --- |
+| `DEVELOPER_ID_CERT_P12` | Base64-encoded `.p12` export of your **Developer ID Application** cert (`base64 -i cert.p12 \| pbcopy`) |
+| `DEVELOPER_ID_CERT_PASSWORD` | Password used when exporting the `.p12` |
+| `APPLE_ID` | Your Apple Developer account email |
+| `APPLE_TEAM_ID` | Your 10-character Apple Team ID |
+| `APPLE_APP_SPECIFIC_PASSWORD` | App-specific password generated at [appleid.apple.com](https://appleid.apple.com) |
+| `DEVELOPER_ID_SIGN_IDENTITY` *(optional)* | Exact signing identity string if the `.p12` contains multiple certificates |
 
 ## Permissions & Caveats
 
